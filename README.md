@@ -262,9 +262,36 @@ that reason. See [CEILINGS.md](docs/project/CEILINGS.md).
 
 ## Download & Install (Windows)
 
+The published v1.3.2 release provides the Windows ZIP below. A new installer
+candidate is available locally under `dist/release_v1.3.2-installer1/`; it has
+not been published or qualified for release. See the
+[installer verification record](docs/project/RELEASE_1.3.2_installer.md).
+
+### Installer candidate (local build)
+
+1. Open `dist/release_v1.3.2-installer1/CMAT-Setup-v1.3.2-installer1.exe`
+2. Run it. It installs for the signed-in user, so it does not ask for an
+   administrator password
+3. Start **CMAT** from the Start menu, or
+   from the desktop shortcut if you ticked that box
+
+It installs to `%LOCALAPPDATA%\Programs\CMAT`. That location is deliberate and
+not a concession: CMAT writes its own settings next to the application —
+`user_prefs.json`, the `validation\` folder that holds hand-coded CSVs, and any
+recipe, construct or pipeline saved while no media library was open — so the
+install folder has to be writable. A machine-wide install under `Program Files`
+would make those writes fail, and the preference write fails quietly by design.
+
+Uninstalling from **Apps & features** leaves those files where they are and
+tells you the path. Measurement weights in `config.json` are never overwritten
+by a newer install; each release also drops the defaults it shipped with as
+`config.factory.json`, so a changed weight is diffable rather than lost.
+
+### No-install folder
+
 1. Go to the [v1.3.2 Windows release](https://github.com/SamuelBabbertResearch/childrens-media-analysis-toolkit/releases/tag/v1.3.2)
 2. Download `CMAT-v1.3.2-windows.zip`
-3. Unzip anywhere (e.g. `C:\CMAT\`)
+3. Unzip anywhere that is writable (e.g. `C:\CMAT\`)
 4. Double-click `CMAT.exe`
 
 No Python, no FFmpeg, no other installs required. Everything is bundled.
@@ -273,7 +300,12 @@ Use the named **Windows ZIP** under release assets. GitHub's separate
 "Source code" archives require Python and the source dependencies below.
 Unzip the whole Windows package and keep `_internal` beside `CMAT.exe`.
 FFmpeg, VLC, the English language model, and the pronunciation dictionary are
-included. Optional Whisper transcription downloads its model on first use.
+included. Optional Whisper transcription downloads its model on first use, which
+needs an internet connection the first time and none afterwards.
+
+The same applies to the ZIP: keep the extracted folder somewhere writable, and
+do not run it off a read-only medium.
+
 
 ---
 
@@ -790,17 +822,55 @@ pip install faster-whisper
 pytest tests/
 ```
 
-**Build the exe:**
+**Build the Windows application:**
 ```bash
-# Place ffmpeg.exe in the project root first, then:
+# Place ffmpeg.exe in the project root first — it is gitignored, and the build
+# now stops if it is missing rather than shipping a bundle that quietly falls
+# back to whatever FFmpeg is on PATH.
+python -m spacy download en_core_web_sm
+python -m nltk.downloader -d .analysis/nltk_data cmudict
 python -m PyInstaller build.spec -y
-copy config.json dist\CMAT\config.json
 ```
 
-Before publishing, run the opt-in packaged check and inspect its JSON report:
-`CMAT.exe --check-package report.json`. It uses synthetic temporary media to
-check analysis, language resources, Qt screens, and bundled VLC playback.
-See [release build notes](docs/project/RELEASE_1.3.2.md).
+Both the spec and the release builder place `config.json` and
+`config.factory.json` beside `CMAT.exe`. That location determines where user
+settings and hand coding are saved. Builds require a fresh output directory;
+use a new `--distpath` for direct PyInstaller builds.
+
+**Build the installer:**
+```bash
+.venv/Scripts/python.exe build_installer.py --suffix=-installer1
+```
+
+That produces the setup executable and portable ZIP in
+`dist/release_v1.3.2-installer1/`, plus `SHA256SUMS.txt`. `BUILD_INFO.json` records
+the build label, executable hash, source-file hashes and dependency versions.
+Use a new suffix for each build; existing bundles are never overwritten.
+The builder never uploads or tags. Inno Setup 6, PyInstaller, the requirements,
+English spaCy model, CMUdict, FFmpeg and 64-bit VLC are required on the builder.
+
+**Then qualify it, on a machine that will actually run it.** A successful build
+is not a release qualification, and both artifacts are unsigned, so an
+antivirus on the build box may refuse them outright:
+
+```powershell
+powershell -File verify_release.ps1 -Version 1.3.2-installer1 `
+  -BundleDir dist\release_v1.3.2-installer1\CMAT `
+  -Setup dist\release_v1.3.2-installer1\CMAT-Setup-v1.3.2-installer1.exe `
+  -InstallDir "$env:TEMP\cmat-verify-installer1" `
+  -OutDir build\release_v1.3.2-installer1\qualification
+```
+
+`CMAT.exe --check-package report.json` qualifies the package: synthetic media,
+analysis, language resources, Qt screens, bundled VLC playback.
+`CMAT.exe --check-install report.json` qualifies the installed layout: the
+`config.json` branch, a real preference round trip, FFmpeg and VLC resolved
+inside the bundle, CMUdict reachable offline, a writable `validation\`, and the
+registry entry Windows should show. Verification uses synthetic data and refuses
+existing CMAT registrations, shortcuts or installation targets. Run it in a
+disposable Windows account; use a fresh report directory. It checks actual user
+file contents through reinstall/uninstall and writes a summary even on failure.
+See [the installer release notes](docs/project/RELEASE_1.3.2_installer.md).
 
 ---
 

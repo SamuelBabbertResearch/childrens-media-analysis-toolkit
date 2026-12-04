@@ -80,7 +80,18 @@ def git_commit() -> str:
 
     Returns `_NOT_A_CHECKOUT` outside a git checkout — a frozen PyInstaller
     build, or a source zip. Never an empty string, which reads as "clean".
+
+    A frozen build answers `_NOT_A_CHECKOUT` without probing at all. `cwd`
+    below is wherever the bundled `analyzer/` ended up, and once CMAT is
+    installed the person choosing the folder decides the answer: an install
+    extracted inside any git working tree used to report that tree's HEAD and
+    stamp a commit into every export and manifest as though it had built the
+    executable. Shipping an installer, which puts the tree wherever a path was
+    typed, made that a packaging question. It is answered here rather than
+    left to whoever chose the folder.
     """
+    if getattr(sys, "frozen", False):
+        return _NOT_A_CHECKOUT
     kwargs: dict[str, Any] = dict(
         capture_output=True, text=True, cwd=_repo_root(), timeout=5)
     if sys.platform == "win32":

@@ -1,5 +1,62 @@
 # CMAT — Decision log
 
+### Preserve build outputs and qualify with disposable installations — 2026-12-03
+
+The local candidate uses `1.3.2-installer1` as its distribution label while
+retaining software version 1.3.2 and export schema 3. Inno's numeric executable
+version is separate from that label. Existing bundles are never cleared by the
+builder or direct spec; each new build uses a fresh output path. Repackaging
+retains the original build identity instead of attributing an old executable to
+the current source. BUILD_INFO records actual source-file and executable hashes.
+
+The verifier refuses an existing installation target, CMAT registry entry or
+shortcut, and never deletes an input directory. It checks synthetic file hashes
+through reinstall/uninstall and uses a fresh report directory. This protects
+research data while making failures and paths containing spaces testable.
+
+Library discovery now reads current directory membership with `os.scandir`.
+Directory mtime/ctime are not reliable membership revisions on Windows; keeping
+the timestamp cache could indefinitely omit added videos from both interfaces.
+No measured values or saved results are changed. A filesystem watcher or a
+cache scoped to one discovery operation can be considered if measured latency
+later warrants it; a persistent timestamp-only cache cannot establish freshness.
+
+### CMAT installs per-user, because the application writes beside itself
+
+**Distribution decision, 2026-12-03.** CMAT now ships `CMAT-Setup-v<X>.exe`
+alongside `CMAT-v<X>-windows.zip`; the ZIP stays published unchanged, and the
+Study Runner stays a separate product with its own packaging. The installer runs
+with the signed-in user's privileges and installs to the per-user Programs
+folder — `%LOCALAPPDATA%\Programs\CMAT`.
+
+Reason: `analyzer/config_loader.py:43-51` returns the executable's own directory
+as the application base, and that is where `analyzer/prefs.py` writes
+`user_prefs.json`, where `analyzer/validation.py:84` creates `validation/` for
+hand-coded CSVs, and where `recipes/`, `constructs/` and `pipelines/` fall back
+to when no media library is open. There is no per-user data concept in the
+codebase — no `QSettings`, no `QStandardPaths`. A machine-wide install under
+`Program Files` would make every one of those writes fail, and `set_pref`
+swallows the failure with `except Exception: pass`, so preferences would never
+persist and nothing would say so.
+
+Rejected: (a) a machine-wide install plus relocating state to `%APPDATA%` — the
+correct long-term shape, but it needs `get_validation_dir()` to take a root,
+roughly forty call sites, and a migration for coding CSVs already sitting in
+`validation/`; (b) granting users write ACLs on a `Program Files` directory,
+which keeps hand coding per-machine inside a folder the repository treats as
+shared research data; (c) letting the installer offer both — two layouts to
+qualify, and the machine-wide one is still wrong until (a) is done.
+
+Also adopted: a newer install never overwrites `config.json`
+(`onlyifdoesntexist uninsneveruninstall`); each release installs its own
+defaults separately as `config.factory.json`; uninstalling leaves user files
+behind. The version stays `1.3.2` because packaging cannot move a measurement —
+and the artifact is recorded as a *new build of* 1.3.2, not a reissue of the
+published one, because `CONTRIBUTING.md` forbids pointing a published tag at
+different code. This build differs: a generated program icon, a new check
+module, a provenance guard, and range-pinned dependencies that resolved newer
+than the qualified build's.
+
 Real decisions and why they were made. Bugs and mistakes belong in
 `LEARNINGS.md`, not here.
 

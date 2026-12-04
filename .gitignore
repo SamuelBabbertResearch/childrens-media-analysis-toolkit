@@ -15,6 +15,12 @@ venv/
 .venv/
 env/
 
+# Program icon. Generated into the project root by build_installer.py from the
+# palette in ui/tokens.py, and read by build.spec if present. It is a build
+# artefact, not artwork under review, and *.png is already ignored so a preview
+# beside it would be invisible either way.
+/icon.ico
+
 # FFmpeg binaries (distributed separately in GitHub Release)
 ffmpeg.exe
 ffprobe.exe

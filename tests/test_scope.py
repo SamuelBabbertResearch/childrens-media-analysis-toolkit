@@ -681,6 +681,34 @@ def test_library_scan_cache_invalidates_when_directory_changes(tmp_path):
     assert [p.name for p in list_episodes(show)] == ["one.mp4", "two.mkv"]
 
 
+def test_library_membership_updates_even_with_unchanged_directory_timestamps(tmp_path, monkeypatch):
+    from analyzer.show_index import list_episodes, list_shows
+    from pathlib import Path
+    root = tmp_path / "library"
+    show = root / "Show"
+    show.mkdir(parents=True)
+    first = show / "one.mp4"
+    first.write_bytes(b"")
+    original_stat = Path.stat
+    snapshots = {root: root.stat(), show: show.stat()}
+
+    def unchanged_stat(path, *args, **kwargs):
+        if path in snapshots:
+            return snapshots[path]
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", unchanged_stat)
+    assert list_episodes(show) == [first]
+    assert list_shows(root) == [show]
+    second = show / "two.mkv"
+    second.write_bytes(b"")
+    assert list_episodes(show) == [first, second]
+    first.unlink()
+    second.unlink()
+    assert list_episodes(show) == []
+    assert list_shows(root) == []
+
+
 # --- the Index obeys the context, and its Shows view is derived --------------
 
 def test_show_rows_are_derived_from_the_episodes_on_screen():
