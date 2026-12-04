@@ -7,6 +7,16 @@ Build with:
     python -m nltk.downloader -d .analysis/nltk_data cmudict
     python -m PyInstaller build.spec -y
 
+or, for a release, let build_installer.py drive all three and then package the
+result with cmat-setup.iss:
+    .venv/Scripts/python.exe build_installer.py
+
+The three staging inputs below -- ffmpeg.exe, .analysis/nltk_data, and a 64-bit
+VLC install -- are asserted rather than assumed, because a missing one either
+warns and continues (FFmpeg, NLTK) or produces a bundle whose frozen behaviour
+differs from the release notes' promise. See docs/project/RELEASE_1.3.0.md for
+the toolchain this file is qualified against.
+
 Output:
     dist/CMAT/CMAT.exe          — launch the app
     dist/CMAT/config.json       — user-editable weights (copied next to exe
@@ -22,7 +32,12 @@ Requirements in dist/CMAT/:
 """
 
 from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
-import os, glob
+import os, glob, shutil
+
+# COLLECT normally deletes the output tree. A build path may also be the user's
+# portable installation, so even direct PyInstaller builds require a fresh path.
+if os.path.exists(os.path.join(DISTPATH, 'CMAT')):
+    raise FileExistsError('CMAT output already exists; choose a fresh --distpath')
 
 # ── Collect complex packages that PyInstaller can't auto-detect ───────────────
 
@@ -49,7 +64,19 @@ wordfreq_datas = [
 
 # textstat uses NLTK's CMU pronunciation corpus for English syllable counts.
 # Bundle it so readability analysis works on an offline research workstation.
-nltk_corpus_datas = [('.analysis/nltk_data', 'nltk_data')]
+#
+# Assert it rather than trusting it. `.analysis/` is gitignored and the corpus
+# only exists if `python -m nltk.downloader -d .analysis/nltk_data cmudict` was
+# run first, so on a clean checkout this datas entry silently collects nothing.
+# PyInstaller warns and continues; the frozen app then fails inside
+# analyzer/vocab_complexity.py:473-479 and reports a readability row as
+# status="failed" — which reads like a data problem, not a packaging one.
+nltk_corpus_dir = '.analysis/nltk_data'
+if not glob.glob(os.path.join(nltk_corpus_dir, '**', 'cmudict*'), recursive=True):
+    raise FileNotFoundError(
+        'NLTK CMUdict not staged at %s. Run:  '
+        'python -m nltk.downloader -d .analysis/nltk_data cmudict' % nltk_corpus_dir)
+nltk_corpus_datas = [(nltk_corpus_dir, 'nltk_data')]
 
 # textstat's Spache/Dale-Chall formulas also require its packaged word lists.
 # Hidden imports collect Python modules, not these resources.
@@ -66,6 +93,30 @@ _vlc_candidates = [
 _vlc_dir = next((p for p in _vlc_candidates if p and os.path.isfile(os.path.join(p, 'libvlc.dll'))), None)
 if _vlc_dir is None:
     raise FileNotFoundError('64-bit VLC is required to build CMAT (or set CMAT_VLC_DIR)')
+
+# FFmpeg gets the same hard failure VLC already has, for the same reason and
+# with a worse outcome if it is missing. ffmpeg.exe is gitignored
+# (.gitignore:18-20), so a clean checkout has none; PyInstaller treats a missing
+# binaries entry as a warning, the build "succeeds", and at runtime
+# analyzer/ffmpeg_path.py:26-34 falls back to a bare "ffmpeg.exe" searched on
+# PATH — which a research workstation will not have. docs/project/
+# RELEASE_1.3.2.md promises "No separate Python, FFmpeg or VLC installation is
+# needed"; this is the only place that promise can be enforced.
+_ffmpeg_local = os.path.join(os.path.dirname(os.path.abspath(SPEC)), 'ffmpeg.exe')
+if not os.path.isfile(_ffmpeg_local):
+    raise FileNotFoundError(
+        'ffmpeg.exe must be in the project root before building '
+        '(%s). It is gitignored, so it is absent from a clean checkout. '
+        'Copy any 64-bit FFmpeg build there; the release notes assume it.'
+        % _ffmpeg_local)
+
+# Program icon. build_installer.py generates icon.ico from the palette in
+# ui/tokens.py into the project root. Absent it, the build still works and the
+# executable carries no icon — which is what every CMAT release did until the
+# installer existed, so a source-only build must not fail on a missing file.
+_icon = os.path.join(os.path.dirname(os.path.abspath(SPEC)), 'icon.ico')
+if os.environ.get('CMAT_NO_ICON') == '1' or not os.path.isfile(_icon):
+    _icon = None
 vlc_bins = [
     (os.path.join(_vlc_dir, 'libvlc.dll'), 'vlc'),
     (os.path.join(_vlc_dir, 'libvlccore.dll'), 'vlc'),
@@ -93,7 +144,15 @@ a = Analysis(
         *vlc_bins,
     ],
     datas=[
-        ('config.json', '.'),   # lands next to CMAT.exe so users can edit weights
+        # In a one-folder build destination '.' resolves to _internal, NOT to
+        # the directory holding CMAT.exe. So this copy is a fallback only, and
+        # analyzer/config_loader.py:43-51 -- which prefers an exe-adjacent
+        # config.json and otherwise returns sys._MEIPASS -- will pick the
+        # _internal branch unless something puts a copy beside the exe. The
+        # release procedure used to rely on a manual Copy-Item for that; for
+        # installed builds build_installer.py places it and the installer owns
+        # it from there. See installer_check.py, which asserts the outcome.
+        ('config.json', '.'),
         ('ui/reference', 'ui/reference'),  # report/pipeline reference stylesheets
         *spacy_datas,
         *en_datas,
@@ -201,7 +260,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=None,           # set to 'icon.ico' if you add one
+    icon=_icon,          # None when icon.ico was not generated; see above
 )
 
 coll = COLLECT(
@@ -214,3 +273,8 @@ coll = COLLECT(
     upx_exclude=[],
     name='CMAT',
 )
+
+# This is required for direct PyInstaller builds as well as installer builds.
+for config_name in ('config.json', 'config.factory.json'):
+    shutil.copy2(os.path.join(os.path.dirname(os.path.abspath(SPEC)), 'config.json'),
+                 os.path.join(DISTPATH, 'CMAT', config_name))

@@ -4,9 +4,80 @@ Previously-on, for a session starting with zero memory. Read this, then
 `TODO.md`, then `DECISIONS.md` and `LEARNINGS.md`. [INDEX.md](../../INDEX.md)
 points at everything else, including the separate provenance-bound study record.
 
-**Last updated:** 2026-10-23 (combined interface refresh and Windows release; the
-2026-09-04 research-credibility audit, Formal-Feature Composite terminology,
-adult-only participant redesign, Clip Finder, and rating-scale entries follow.)
+**Last updated:** 2026-12-03 (Windows executable/installer continuation; earlier
+release, research and implementation records follow).
+
+## Windows executable continuation — 2026-12-03
+
+The user asked to finish the existing executable work. The current local
+candidate label is `1.3.2-installer1`, kept separate from the published v1.3.2
+and the earlier local build. See [the candidate record](RELEASE_1.3.2_installer.md)
+for artifacts, verification and outstanding qualification. Source work is on
+`codex/windows-installer-completion`, targeting the `chaoliu-cl` GitHub fork.
+Unrelated local proposal documents remain outside this executable-work commit.
+
+Fixed build ordering, ZIP creation, direct-spec config placement, suffix handling,
+build overwrite protection, installation diagnostic bugs and unsafe verification.
+The verifier no longer deletes its caller's target folder; it refuses existing
+installations/shortcuts and checks synthetic file contents through reinstall and
+uninstall. `tests/test_windows_packaging.py` covers packaging regressions.
+
+The initial full suite reproduced the Windows directory timestamp-cache defect.
+The shared scanner now reads current membership with scandir; a regression holds
+timestamps constant through additions/removals. No measurement formulas or
+stored research results changed. Source diagnostics exercise synthetic media and
+both hand-coding CSVs in temporary directories.
+
+Windows launch denial is now evidenced by Defender event 1121 and IT-managed
+Exploit Guard rule `01443614-CD74-433A-B99E-2ECDC07BFC25`. No protection was
+changed. Follow TODO and the candidate record to qualify on an authorized test
+machine; do not equate source tests or compiler success with a working installer.
+
+Verification after the scanner correction: **834 passed, 13 absent-media skips**
+in an isolated source copy; final source package diagnostic passed. Packaging and
+discovery focused run: 72 passed. The release record retains the initial failed
+suite separately, so the reason the result changed remains inspectable.
+
+Final artifacts: `dist/release_v1.3.2-installer1/` contains the setup, portable
+ZIP, bundle and checksums. Archive inspection checked 4,272 files and source
+identity checked 108 fingerprints. The actual verifier failed at executable
+launch with Access Denied, saved `all_passed: false`, and never installed the app.
+The outstanding step is IT-authorized executable/install qualification, followed
+by ordinary desktop and audible-playback checks; this is not a completed release.
+
+## Earlier Windows installer attempt — 2026-12-03 (superseded)
+
+CMAT now has a real Windows installer as a third deliverable beside the ZIP and
+the source archive. **Built here; not qualified here** — see
+[RELEASE_1.3.2_installer.md](RELEASE_1.3.2_installer.md) for the artifact sizes,
+checksums and the commands still to be run.
+
+User decisions behind the shape: per-user install with no elevation; the version
+stays 1.3.2; the ZIP stays published; the Study Runner is not packaged;
+`config.json` and hand coding survive both upgrade and uninstall; a program icon
+is generated rather than left absent. Transcription weights remain a first-run
+download.
+
+New and changed: `cmat-setup.iss`, `build_installer.py`, `installer_check.py`,
+`verify_release.ps1`, `docs/project/THIRD_PARTY_NOTICES.md`;
+`build.spec` (staged-input assertions, icon, a corrected `config.json`
+comment); `analyzer/version.py` (a frozen build no longer reports a commit that
+did not build it); `cmat_qt.py` (`--check-install`).
+
+What ran here: full source suite in a fresh Python 3.12 venv pinned to
+`requirements.txt` — **819 passed, 13 skipped**, matching the published v1.3.2
+record; `ISCC` compile of the real installer; the installer script also compiled
+and installed against a dummy stub tree to confirm the upgrade-preserves-config
+behaviour. What could not run: anything that executes `CMAT.exe` or the setup —
+see the LEARNINGS entry "Locally-compiled executables unreadable on the build
+machine".
+
+**Next step.** On the machine that qualified v1.3.2, run `verify_release.ps1`
+with the bundle, the setup, a throwaway install directory and an output
+directory, then record its summary JSON in the release notes. Decide there
+whether this artifact attaches to the published v1.3.2 or carries the next
+release — it is a new build of 1.3.2, not a reissue of the published bytes.
+
 
 ---
 

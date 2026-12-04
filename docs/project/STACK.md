@@ -12,7 +12,7 @@ without asking** — several were chosen for a reason recorded in
 |---|---|
 | Language | **Python 3.11+** (developed and tested on 3.13) |
 | Platform | **Windows** — this is a Windows desktop application, not cross-platform-first |
-| Distribution | PyInstaller (`build/`, `dist/`); FFmpeg shipped separately in the GitHub release |
+| Distribution | PyInstaller one-folder bundle (`build/`, `dist/`), published two ways: `CMAT-Setup-v<X>.exe` (per-user installer, `cmat-setup.iss` + `build_installer.py`) and `CMAT-v<X>-windows.zip` (the same bundle, no installer). FFmpeg is **bundled inside** `_internal/`, not shipped separately |
 
 Windows is a product constraint, not an accident: file dialogs, keyboard
 conventions, window management, DPI and accessibility all follow the platform.
@@ -25,7 +25,7 @@ Nothing may trade a Windows behaviour for a visual effect.
 | Cut / scene detection | **PySceneDetect** | `ContentDetector` / `AdaptiveDetector` |
 | Cut detection (optional) | **TransNetV2** | finds ~5–7% more transitions — see the corpus warning below |
 | Frame analysis | **OpenCV** + **NumPy** | one shared frame pass for colour, motion, flashing |
-| Audio | **FFmpeg** | must be on PATH; located by `analyzer/ffmpeg_path.py` |
+| Audio | **FFmpeg** | bundled as `_internal/ffmpeg.exe`; `build.spec` fails the build if it was not staged. `analyzer/ffmpeg_path.py` falls back to PATH only when the bundle has none — the silent case the assertion closes |
 | Aggregation / export | **pandas** | |
 | Speech (optional) | **faster-whisper** | only runs when no caption file is found |
 | Language metrics | **spaCy**, **wordfreq** | **English only** |
@@ -37,8 +37,8 @@ makes pacing incomparable across shows — migrate all or none.
 
 | Purpose | Choice | Notes |
 |---|---|---|
-| GUI (shipping) | **Tkinter** | `gui*.py` — the front-end users actually run |
-| GUI (in progress) | **PySide6** (Qt 6) | `ui/` — the replacement being built |
+| GUI (Windows executable) | **PySide6** (Qt 6) | `cmat_qt.py` and `ui/`, packaged by `build.spec` |
+| GUI (classic source front-end) | **Tkinter** | `gui*.py`, maintained alongside the Qt front-end |
 | Charts | **matplotlib** | `FigureCanvasQTAgg`; imported lazily — it costs ~1s to load |
 | Video playback | **python-vlc** + **VLC** | hand coding only; 64-bit VLC required to match the interpreter |
 | YouTube metadata | **yt-dlp** (subprocess) | sampler only; optional, listing only — never downloads a video |

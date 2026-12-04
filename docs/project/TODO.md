@@ -5,7 +5,83 @@ removed, not ticked. Longer-term work lives in `ROADMAP.md`.
 
 ---
 
+## Qualify the Windows installer candidate — 2026-12-03
+
+Source handoff branch: `codex/windows-installer-completion` on the `chaoliu-cl`
+GitHub fork. Review it before merging; the binary candidate remains local and
+unqualified. Unrelated proposal work is preserved locally outside this commit.
+
+The current candidate is `1.3.2-installer1`, separate from the published v1.3.2
+bytes and the earlier unqualified local setup. See
+`RELEASE_1.3.2_installer.md` for the current build/check record. The verifier now
+refuses existing installations and existing output data. In a disposable Windows
+account where CMAT is permitted to execute, run
+
+```powershell
+powershell -File verify_release.ps1 -Version 1.3.2-installer1 `
+  -BundleDir dist\release_v1.3.2-installer1\CMAT `
+  -Setup dist\release_v1.3.2-installer1\CMAT-Setup-v1.3.2-installer1.exe `
+  -InstallDir "$env:TEMP\cmat-verify-installer1" `
+  -OutDir build\release_v1.3.2-installer1\qualification
+```
+
+and record the summary JSON in `RELEASE_1.3.2_installer.md`, naming the machine.
+A blocked launch is not a successful qualification. Defender event 1121 confirms
+an IT-managed Exploit Guard rule (`01443614-CD74-433A-B99E-2ECDC07BFC25`) blocked
+CMAT on this workstation. No policy was changed. IT approval for the candidate,
+or an authorized test machine, is needed for executable and installer checks.
+Use a new report directory for each attempt; failed runs retain their reports.
+
+Latest attempt: `build/exe-completion/candidate-qualification/verify-release-summary.json`
+on F-PW0AKMZQ, 2026-12-03, stopped at executable launch with Access Denied;
+installation was not reached. Source suite is now 834 passed / 13 absent-media
+skips, and the source diagnostic and static archive audits passed. The earlier
+directory-cache failure is fixed, not an outstanding release task.
+
+Then decide publication. This is a *new build of* 1.3.2 — it carries a generated
+icon, a new check module and a provenance guard, and range-pinned dependencies
+resolved newer than the qualified build (`pandas` 3.0, `matplotlib` 3.11,
+`reportlab` 5.1 against a `numpy 1.26.4` / `PySide6 6.8.3` core). Publishing it
+under the existing v1.3.2 tag would put different code behind a published tag,
+which `CONTRIBUTING.md` forbids; `build_installer.py --suffix` exists for
+labelling it instead.
+
+### Packaging defects found and left open, on purpose
+
+These remain separate development slices; the list does not certify the
+candidate for release.
+
+- **`analyzer/prefs.py:57-61` swallows a failed preference write** with
+  `except Exception: pass`. A read-only folder produces a silent reset, not an
+  error. A one-time surfaced warning is the fix; the per-user install only
+  avoids it by choosing a writable directory.
+- **`get_validation_dir()` takes no root**, so hand coding lands in the
+  application folder rather than the media library, and it is the one
+  `_base_dir()` user that is unconditional — about forty call sites in
+  `ui/handcoding.py`. Making it root-relative is the honest fix and also the
+  prerequisite for a machine-wide install.
+- **`data/norms` was never bundled**, so age-of-acquisition and concreteness are
+  absent from every frozen build and reported as "not installed". Either ship
+  them or say so in the interface; do not leave a measure that only exists in
+  source form.
+- **`analyzer/optional_tools.py:133` shells out to `sys.executable -m pip`**,
+  which cannot work in a frozen app where `sys.executable` is `CMAT.exe`. Hide
+  the control when frozen, and say why.
+- **`analyzer/youtube_fetch.py:43` probes a hardcoded `Python313` path**, and
+  `yt-dlp.exe` is not bundled, so YouTube sampling is unavailable in every
+  packaged build while the code implies otherwise.
+- **The bundle carries spaCy's own test suite** (`_internal/spacy/tests/...`)
+  and `_tk_data`. Several MB of code no researcher will run, in a 330 MB
+  download. Add them to `excludes`.
+- **The Study Runner writes `participant_data/` beside its own executable**,
+  which `TODO.md` already tracks; an installer makes "anywhere a person typed a
+  path" the normal case, so it deserves its own priority.
+
 ## Current release integration — 2026-10-26
+
+**Local status checked 2026-12-02:** `master` at `03b0012` already contains the
+PR #16 merge. The pending-merge instruction below and the older integration
+instructions are historical for this checkout; other laptops were not checked.
 
 v1.3.2 is published and verified. Review and merge [PR #16](https://github.com/SamuelBabbertResearch/childrens-media-analysis-toolkit/pull/16) into master under CONTRIBUTING.md, then update both laptops. Source/tag f30148f; see RELEASE_1.3.2.md. The private researcher report is complete and stays outside GitHub assets.
 
@@ -176,15 +252,9 @@ small. The shared Qt scale is now 14 px for body/table/grid, with 30 px controls
 and 29 px data rows; the Classic Desktop UI follows at 10 pt. Report and recipe
 HTML plus both painted canvases consume the same scale. Focused verification:
 **218 passed**. The complete suite reached **797 passed, 13 skipped, 1
-failed**: the unrelated, repeatable directory-scan cache invalidation failure
-described below.
-
-**Directory-scan cache invalidation, found 2026-09-17.**
-`tests/test_scope.py::test_library_scan_cache_invalidates_when_directory_changes`
-fails on this Windows filesystem because creating a second file can leave both
-directory `st_mtime_ns` and `st_ctime_ns` unchanged; `_scan_directory` then
-returns the cached first listing. Fix this as a separate performance/cache
-session—do not fold it into the typography change. See `LEARNINGS.md`.
+failed**: the directory-scan cache defect subsequently repaired during Windows
+executable qualification on 2026-12-03; see `LEARNINGS.md` and the installer
+candidate record. This historical test count is retained, not a current failure.
 
 **Constructs zoom controls, implemented 2026-09-17.** The Constructs toolbar
 now has labelled Zoom out / Zoom in buttons, a percentage readout, and Reset

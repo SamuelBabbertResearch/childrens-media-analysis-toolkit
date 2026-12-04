@@ -1,11 +1,134 @@
 # CMAT — Learnings
 
+## An unfinished verifier could destroy the data it claimed to protect — 2026-12-03
+
+The initial `verify_release.ps1` recursively removed whatever InstallDir named,
+ignored several process exits, reused report filenames, and checked only that
+directories survived uninstall. It never seeded a preference file. Reinstall
+could therefore fail while the script reported preserved configuration, and a
+caller could accidentally delete an existing installation before any test.
+The replacement refuses existing targets/registrations/shortcuts, quotes paths,
+checks exit codes and report status, verifies synthetic user-file hashes and
+factory-default refresh, and records failure in a summary JSON.
+
+The install diagnostic also used an unbraced registry GUID, read NLTK data
+before configuring its bundled search path, and tried to read `.dll` from a VLC
+Instance instead of the wrapper module. Fixed those entry paths; writable probes
+now use unique filenames and source-mode invocation refuses to touch real data.
+The icon is generated before freezing, and direct spec builds stage config too.
+
+Defender event 1121 identified the launch denial as the IT-managed Exploit Guard
+rule `01443614-CD74-433A-B99E-2ECDC07BFC25`. This is observed policy evidence,
+not an inference from a generic Access Denied error. No protection was disabled.
+
+The first full suite in this session reproduced the previously recorded directory
+timestamp-cache failure (832 passed, 13 skipped, one failure). Removing the
+persistent timestamp-only listing cache fixes the shared discovery path. The
+new regression holds directory timestamps constant while adding and removing
+videos, checking both episode and show membership. See the release record for
+the subsequent verification result.
+
 Things that went wrong, why, and how to avoid them. Architecture choices belong
 in `DECISIONS.md`, not here.
 
 Format: **what went wrong** · why · how to avoid it.
 
 ---
+
+## A layout contract enforced by a Copy-Item in prose — 2026-12-03
+
+**What went wrong.** Adding a Windows installer turned up that
+`analyzer/config_loader.py:43-51` chooses the application's base directory by
+testing whether `config.json` exists *next to the executable*, and otherwise
+returns `sys._MEIPASS`, which in a one-folder build is `_internal`. So the
+directory holding `user_prefs.json`, `validation/` hand coding, and the
+`recipes/`/`constructs/`/`pipelines/` fallbacks is decided by one file's
+location. `build.spec` commented that its `config.json` datas entry "lands next
+to CMAT.exe"; in a PyInstaller 6 one-folder build destination `.` resolves to
+`_internal`, so it does not. The copy beside the exe came from
+`Copy-Item config.json dist/release_v<X>/CMAT/config.json`, written in
+`docs/project/RELEASE_1.3.0.md` — and a build that skipped that step would have
+passed every check that existed.
+
+**Why.** Nothing asserted the outcome, because the contract lived in prose, and
+the failure is invisible from the interface: the application opens, analyses,
+renders and plays, and writes the researcher's work into `_internal` instead of
+where they will look for it.
+
+**Avoid.** Put the rule in the call, then prove it in the artefact. The build
+now places `config.json` itself, the installer owns it, and `installer_check.py`
+(reached with `CMAT.exe --check-install`) fails when `_base_dir()` does not
+resolve to the executable's directory. A comment naming a file location is a
+wish; an assertion on the built artefact is a check.
+
+## Build inputs a clean checkout does not have, and a build that succeeds anyway
+
+**What went wrong.** `build.spec` needs `ffmpeg.exe` in the project root and
+`.analysis/nltk_data` containing CMUdict. Neither existed here — FFmpeg is
+gitignored, and `.analysis/` appears only if a documented downloader step was
+run. PyInstaller treats a missing `binaries` or `datas` entry as a warning, so
+the build reports success while shipping a bundle with no FFmpeg and no
+dictionary.
+
+**Why.** The consequences surface downstream and unobviously.
+`analyzer/ffmpeg_path.py:26-34` falls back to a bare `ffmpeg.exe` searched on
+PATH, which a research workstation will not have, so the failure arrives later
+as a subprocess error with no CMAT-level message. Missing CMUdict makes
+`textstat` raise inside `analyzer/vocab_complexity.py:473-479`, which is caught
+and returned as `VocabResult(status="failed")` — a plausible failed row in a
+results table, which reads as a data problem rather than a packaging one.
+
+**Avoid.** Assert staged build inputs the way `build.spec` already insists on
+VLC, and name in the message the command that stages the input.
+`build_installer.check_prerequisites()` and the two `build.spec` guards do this
+now. Wherever a silent `except` sits downstream, a missing input is
+indistinguishable from a bad measurement.
+
+## An installer script assumed correct until it was compiled
+
+**What went wrong.** The first revisions of `cmat-setup.iss` each looked right
+and each failed Inno Setup 6.3.3: backslash line continuations (setup-file
+sections have none — every entry is one physical line); `;` comments inside
+`[Code]` (Pascal Script wants `//`, and the compiler answered "'BEGIN' expected"
+somewhere far away); `WizardStyle=default` (the values are `classic` and
+`modern`); `Information` for `mbInformation`; juxtaposing
+`ExpandConstant(...)` with `#13#10`, which only concatenates string *literals*;
+and `x64`, deprecated in favour of `x64compatible`.
+
+**Why.** Setup scripts are written rarely, by reasoning locally about one file,
+and the compiler's line numbers point at the symptom rather than the cause, so
+the temptation is one fix per round trip.
+
+**Avoid.** Compile the script against a throwaway dummy tree — an empty
+`_internal`, a one-line `config.json`, a stub `CMAT.exe` — before any real
+bundle exists. It costs under a second and validates `[Setup]`, `[Files]`,
+`[Icons]`, `[Run]` and the Pascal. Then install that stub and assert the
+behaviour actually wanted: here it revealed that a *reinstall* preserved an
+edited `config.json` only with `uninsneveruninstall` in addition to
+`onlyifdoesntexist`, because on a first install the installer owns that file and
+Inno deletes what it laid down.
+
+## Locally-compiled executables unreadable on the build machine, which is not a pass
+
+**What went wrong.** PyInstaller finished successfully and `CMAT.exe` could not
+be started: `Access is denied` from PowerShell and from `cmd`, and
+`PermissionError` from Python when merely *reading* it — normal size, normal
+mode bits. A compiled Inno setup behaved identically. A `whoami.exe` copied into
+the same directory ran fine, so the judgement was about the file, not the path.
+Defender real-time protection was on; reading exclusions reported "Must be an
+administrator".
+
+**Why.** Endpoint protection weighs unsigned, never-seen binaries. Both
+artefacts here are exactly that: locally compiled, unsigned, with a fresh hash
+each build. Correctness earns no exemption, so a build can be sound and still be
+impossible to verify on the machine that made it.
+
+**Avoid.** Do not read a blocked launch as a broken artefact, and do not report
+"the build succeeded" as if it covered running it. State which half happened.
+`build_installer.py` ends by printing the commands that must be run elsewhere,
+`verify_release.ps1` is the waiting launcher those checks need, and the release
+record names the machine each check ran on. This is the same rule as
+*"do not declare completion from the builder's side"*.
 
 ## A directory timestamp is not a sufficient cache revision on Windows
 
@@ -27,6 +150,11 @@ policy, or another key that can observe membership changes, and keep the test
 that performs two immediate writes. This was recorded rather than repaired in
 the typography session so a cache-correctness change receives its own scope
 and verification.
+
+**Resolved 2026-12-03.** The scanner now enumerates current membership rather
+than retaining a timestamp-only cache. The original regression and a new
+constant-timestamp addition/removal case pass; the full isolated suite passes
+834 tests with 13 absent-media skips. See the installer candidate record.
 
 ---
 
