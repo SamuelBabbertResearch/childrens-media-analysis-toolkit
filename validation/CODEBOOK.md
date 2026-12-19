@@ -146,3 +146,20 @@ a contiguous segment is acceptable **only if the segment bounds are chosen and w
 into VALIDATION_LOG.md before watching the episode** (e.g., "minutes 5:00–10:00").
 Pass the same bounds to `compare --start --end` so false positives outside the window
 are excluded from scoring.
+
+
+### Endpoint timing in CMAT 1.3.3.dev0 (2026-11-05)
+For new fade-in, fade-out and dissolve marks, record the first and last frames
+of the gradual transition using Mark Start and Mark End. CMAT retains
+`start_sec` and `end_sec`, records their difference as `duration_sec`, and
+computes `timestamp_sec = (start_sec + end_sec) / 2` for boundary comparisons.
+This is the temporal midpoint of the recorded interval, not a judgement of
+equal visual contribution. `timing_basis=interval_midpoint` and
+`timing_schema=2` identify this method in the CSV.
+
+Earlier single-timestamp marks remain unchanged; their endpoints are unknown
+and must not be reconstructed from the timestamp. Editing an earlier gradual
+transition requires supplying both endpoints. This supersedes the approximate
+midpoint instruction above for newly interval-coded transitions only. Hard
+cuts still mark one incoming frame and never have a range. Use Edit time (or
+double-click a transition row), then Save Sheet, to retain a correction.

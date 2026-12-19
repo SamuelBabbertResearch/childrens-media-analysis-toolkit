@@ -291,6 +291,57 @@ class _StubPlayer:
             callback(self.stamp_at)
 
 
+def test_edit_coded_time_survives_csv_roundtrip(window, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QDialog, QDoubleSpinBox
+    from analyzer.validation import parse_manual_csv
+
+    root, episodes = _library(tmp_path, ["Timing"])
+    window.set_root(root)
+    code = window._handcoding.cuts
+    code._player = _StubPlayer()
+    code._load_episode(episodes[0])
+    code._append_transition(0.1, "fade_in", "", "original note")
+    code._append_transition(1, "hard_cut", "change", "other row")
+    code._table.setCurrentItem(code._table.topLevelItem(0))
+
+    def accept_edit(dialog):
+        dialog.findChild(QDoubleSpinBox, "start_sec").setValue(1.0)
+        dialog.findChild(QDoubleSpinBox, "end_sec").setValue(1.75)
+        return QDialog.Accepted
+
+    monkeypatch.setattr(QDialog, "exec", accept_edit)
+    code._btn_edit_time.click()
+    assert code._dirty
+    assert code._events[1]["timestamp_sec"] == 1.375
+    assert code._events[1]["notes"] == "original note"
+    code._save_sheet()
+    rows = parse_manual_csv(code._sheet)
+    assert [(r["timestamp_sec"], r["type"]) for r in rows] == [
+        (1, "hard_cut"), (1.375, "fade_in")]
+    code._read_sheet(code._sheet)
+    assert code._events[1]["timestamp_sec"] == 1.375
+
+
+def test_cancel_time_edit_preserves_mark(window, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QDialog, QDoubleSpinBox
+    root, episodes = _library(tmp_path, ["Timing"])
+    window.set_root(root)
+    code = window._handcoding.cuts
+    code._player = _StubPlayer()
+    code._load_episode(episodes[0])
+    code._append_transition(0.1, "fade_in", "", "")
+    code._table.setCurrentItem(code._table.topLevelItem(0))
+    before = [dict(row) for row in code._events]
+
+    def cancel_edit(dialog):
+        dialog.findChild(QDoubleSpinBox).setValue(2)
+        return QDialog.Rejected
+
+    monkeypatch.setattr(QDialog, "exec", cancel_edit)
+    code._btn_edit_time.click()
+    assert code._events == before
+
+
 def test_marking_while_paused_records_immediately(window, tmp_path):
     """The common case: no settle needed, the event is there right away."""
     root, episodes = _library(tmp_path, ["S01 E01"])
@@ -434,7 +485,7 @@ def test_the_worklist_row_follows_a_save(window, tmp_path):
     ("Hand Code Fantastical Events", "code", "_events.csv", "event_type", "physical"),
 ])
 def test_direct_coding_choices_write_the_correct_engine_sheet(
-        window, tmp_path, label, attr, suffix, field, value):
+        window, tmp_path, monkeypatch, label, attr, suffix, field, value):
     from analyzer.validation import parse_manual_csv
     from analyzer.event_coding import parse_event_csv
     from ui.main_window import STAGE_TABS
@@ -451,8 +502,15 @@ def test_direct_coding_choices_write_the_correct_engine_sheet(
     assert tab._views.current() == label
     assert tab.validate._btn_detect.isHidden()
     assert tab.validate._btn_compare.isHidden()
+    from PySide6.QtWidgets import QFileDialog
+    starts = []
+    def choose(parent, title, initial, filters):
+        starts.append(initial)
+        return initial, ""
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", choose)
     view.set_target(episodes[0])
     view._btn_open.click()
+    assert starts == [str(episodes[0])]
     assert player.opened == episodes
     view._btn_mark.click()
     view._btn_save.click()
@@ -469,3 +527,81 @@ def test_direct_coding_choices_write_the_correct_engine_sheet(
     assert view._events[0][field] == value
     stage = "handcode_transitions" if attr == "cuts" else "handcode_events"
     assert STAGE_TABS[stage] == ("Human coding", label)
+
+
+@pytest.mark.parametrize("attr", ["cuts", "code"])
+def test_open_episode_browses_again_after_loading(window, tmp_path, monkeypatch, attr):
+    from PySide6.QtWidgets import QFileDialog
+    root, episodes = _library(tmp_path, ["Baby", "Kid"])
+    window.set_root(root)
+    view = getattr(window._handcoding, attr)
+    view._player = _StubPlayer()
+    choices = iter([str(episodes[0]), "", str(episodes[1])])
+    starts = []
+    def choose(parent, title, initial, filters):
+        starts.append(Path(initial))
+        return next(choices), ""
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", choose)
+    view._btn_open.click()
+    view._btn_mark.click()
+    view._btn_save.click()
+    sheet = view._sheet
+    saved = sheet.read_bytes()
+    view._btn_open.click()
+    assert view._player.opened == episodes[:1]
+    assert view._sheet == sheet and len(view._events) == 1
+    view._btn_open.click()
+    assert starts == [root, episodes[0].parent, episodes[0].parent]
+    assert view._player.opened == episodes
+    assert view._sheet != sheet and not view._events
+    assert sheet.read_bytes() == saved
+
+
+def test_range_stamping_and_hard_cut_edit(window, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QDialog, QDoubleSpinBox
+    from analyzer.validation import parse_manual_csv
+    root, episodes = _library(tmp_path, ["Ranges"])
+    window.set_root(root)
+    code = window._handcoding.cuts
+    code._player = _StubPlayer()
+    code._load_episode(episodes[0])
+    code._type.setCurrentIndex(code._type.findData("fade_out"))
+    code._player.stamp_at = 2.125
+    code._btn_start.click()
+    assert code._events == []
+    code._player.stamp_at = 4.375
+    code._btn_end.click()
+    code._append_transition(7, "hard_cut", "change", "keep")
+    code._table.setCurrentItem(code._table.topLevelItem(1))
+    def edit(dialog):
+        assert len(dialog.findChildren(QDoubleSpinBox)) == 1
+        dialog.findChild(QDoubleSpinBox).setValue(6.75)
+        return QDialog.Accepted
+    monkeypatch.setattr(QDialog, "exec", edit)
+    code._btn_edit_time.click()
+    code._save_sheet()
+    rows = parse_manual_csv(code._sheet)
+    assert rows[0]["start_sec"] == 2.125
+    assert rows[0]["end_sec"] == 4.375
+    assert rows[0]["timestamp_sec"] == 3.25
+    assert rows[0]["duration_sec"] == 2.25
+    assert rows[1]["timestamp_sec"] == 6.75
+    assert "start_sec" not in rows[1]
+    assert rows[1]["scene_relation"] == "change"
+    assert rows[1]["notes"] == "keep"
+    code._read_sheet(code._sheet)
+    assert code._events == rows
+
+
+def test_interval_validation_and_classic_preservation():
+    from analyzer.transition_timing import set_transition_time
+    from gui_coding_editor import CodingSheetEditor
+    for start, end in [(3, 2), (2, 2), (-1, 3), (float("nan"), 3), (1, None)]:
+        with pytest.raises(ValueError):
+            set_transition_time({"type": "fade_in"}, start=start, end=end)
+    with pytest.raises(ValueError):
+        set_transition_time({"type": "hard_cut"}, start=1, end=2)
+    row = {"type": "fade_in", "timestamp_hms": "00:00:99", "start_sec": "1.125", "end_sec": "3.875", "notes": "keep"}
+    result = CodingSheetEditor._normalize_transition(row)
+    assert result["timestamp_sec"] == 2.5
+    assert result["notes"] == "keep"

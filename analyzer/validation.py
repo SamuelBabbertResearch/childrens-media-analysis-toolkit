@@ -204,13 +204,23 @@ def parse_manual_csv(path: Path, warn_cb: Callable[[str], None] | None = None) -
             if rel and rel not in ("within", "change") and warn_cb:
                 warn_cb(f"row {i} — unrecognized scene_relation {rel!r} "
                         f"(use within/change)")
-            rows.append({
+            parsed = {
                 "timestamp_sec": round(ts, 3),
                 "timestamp_hms": sec_to_hms(ts),
                 "type":          t_type or "unknown",
                 "notes":         (row.get("notes") or "").strip(),
                 "scene_relation": rel,
-            })
+            }
+            from .transition_timing import set_transition_time
+            start, end = row.get("start_sec"), row.get("end_sec")
+            if start not in (None, "") or end not in (None, ""):
+                # Never silently discard an interval on load/save.
+                parsed = set_transition_time(parsed,
+                    start=start if start not in (None, "") else None,
+                    end=end if end not in (None, "") else None)
+            else:
+                parsed = set_transition_time(parsed, seconds=ts)
+            rows.append(parsed)
     return sorted(rows, key=lambda r: r["timestamp_sec"])
 
 

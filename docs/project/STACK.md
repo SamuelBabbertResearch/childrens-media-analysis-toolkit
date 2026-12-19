@@ -50,7 +50,9 @@ makes pacing incomparable across shows — migrate all or none.
 Coding means naming the moment something happens. On Windows `QMediaPlayer`
 goes through Media Foundation, where a seek lands on the nearest keyframe
 rather than the frame asked for — a coder would record the wrong timestamp
-with no way to tell. libvlc decodes and steps frames itself.
+with no way to tell. libvlc handles playback. The Qt frame and second
+buttons use PyAV for paused previews and the decoded presentation timestamp
+for coding. PyAV also ships with the speech transcription dependencies.
 
 VLC is a real external dependency. `ui/player.available()` reports its absence
 and the Human coding tab disables itself with the reason, rather than opening

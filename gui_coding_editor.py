@@ -20,6 +20,7 @@ scene_relation column to pre-existing transition sheets).
 from __future__ import annotations
 
 import csv
+from analyzer.transition_timing import set_transition_time, TIMING_COLUMNS
 import os
 from datetime import datetime
 from pathlib import Path
@@ -50,10 +51,12 @@ SCHEMAS: dict[str, dict] = {
             ("type", "Type", 100, "choice", _TRANSITION_CHOICES, True),
             ("scene_relation", "Scene rel.", 90, "choice",
              ["", "within", "change"], True),
-            ("notes", "Notes", 380, "text", None, True),
+            ("notes", "Notes", 250, "text", None, True),
+            ("start_sec", "Start (s)", 75, "number", None, True),
+            ("end_sec", "End (s)", 75, "number", None, True),
         ],
         # written to CSV but not shown (kept for parser compatibility)
-        "hidden_keys": ["timestamp_sec"],
+        "hidden_keys": ["timestamp_sec", "duration_sec", "timing_basis"],
     },
     "events": {
         "suffix": "_events.csv",
@@ -79,20 +82,8 @@ def detect_schema(path: Path) -> str:
 
 
 def _fmt_hms(sec: float) -> str:
-    """mm:ss, keeping tenths when the time is sub-second precise.
-
-    Stamped times from the built-in player are millisecond-accurate; rounding
-    them to whole seconds would throw away exactly the precision that makes
-    tighter compare tolerances meaningful. parse (hms_to_sec) accepts the
-    fractional form transparently.
-    """
-    if sec >= 3600:
-        return sec_to_hms(sec)  # >1h: fall back to whole seconds
-    m = int(sec // 60)
-    s = sec - 60 * m
-    if abs(s - round(s)) < 0.05:
-        return f"{m:02d}:{int(round(s)):02d}"
-    return f"{m:02d}:{s:04.1f}"
+    """Keep millisecond precision when editing or reopening a frame mark."""
+    return set_transition_time({}, seconds=sec)["timestamp_hms"]
 
 
 # ── Column tooltips (attached to the entry-bar widgets) ───────────────────────
@@ -408,9 +399,9 @@ class CodingSheetEditor(tk.Toplevel):
                             and "<" not in note:
                         self._sheet_note = (self._sheet_note + " " + note).strip()
                     continue
-                if not t and t_sec:
+                if t_sec:
                     try:
-                        t = sec_to_hms(float(t_sec))
+                        t = _fmt_hms(float(t_sec))
                     except ValueError:
                         continue
                 row = {key: (raw.get(key) or "").strip()
@@ -418,6 +409,14 @@ class CodingSheetEditor(tk.Toplevel):
                 row["timestamp_hms"] = t
                 self._rows.append(row)
         self._sort_rows()
+
+    @staticmethod
+    def _normalize_transition(row):
+        start, end = row.get("start_sec"), row.get("end_sec")
+        if start not in (None, "") or end not in (None, ""):
+            return set_transition_time(row, start=start if start not in (None, "") else None,
+                                       end=end if end not in (None, "") else None)
+        return set_transition_time(row, seconds=hms_to_sec(row["timestamp_hms"]))
 
     def _sort_rows(self) -> None:
         def _key(r: dict) -> float:
@@ -434,6 +433,17 @@ class CodingSheetEditor(tk.Toplevel):
         for hidden in self._schema["hidden_keys"]:
             if hidden not in header:
                 header.insert(1, hidden)
+        if self._schema is SCHEMAS["transitions"]:
+            try:
+                updated = [self._normalize_transition(row) for row in self._rows]
+            except ValueError as exc:
+                self._status(str(exc))
+                return
+            self._rows = updated
+            self._render()
+        else:
+            for row in self._rows:
+                row["timestamp_sec"] = hms_to_sec(row["timestamp_hms"])
         self._sort_rows()
         with self._path.open("w", newline="", encoding="utf-8") as fh:
             w = csv.writer(fh)
@@ -663,6 +673,9 @@ class CodingSheetEditor(tk.Toplevel):
     def _add_row(self, _event=None) -> None:
         time_key = self._cols[0][0]
         t_raw = self._entry_vars[time_key].get().strip()
+        if self._schema is SCHEMAS["transitions"] and any(
+                self._entry_vars[k].get().strip() for k in ("start_sec", "end_sec")):
+            t_raw = t_raw or "0:00"  # replaced by the shared midpoint calculation
         if not t_raw:
             self._flash(self._entry_widgets[time_key])
             return
@@ -687,6 +700,12 @@ class CodingSheetEditor(tk.Toplevel):
         self._entry_widgets[time_key].focus_set()
 
     def _commit_new_row(self, row: dict) -> None:
+        if self._schema is SCHEMAS["transitions"]:
+            try:
+                row = self._normalize_transition(row)
+            except ValueError as exc:
+                self._status(str(exc))
+                return
         for key, _l, _w, kind, _c, _b in self._cols:
             if kind == "choice":
                 self._register_choice(key, row.get(key, ""))
@@ -769,6 +788,14 @@ class CodingSheetEditor(tk.Toplevel):
             return
         ci = int(col[1:]) - 1
         key, _label, _w, kind, choices, _b = self._cols[ci]
+        row = self._rows[int(iid)]
+        if self._schema is SCHEMAS["transitions"]:
+            if key == "timestamp_hms" and row.get("start_sec") not in (None, ""):
+                self._status("Midpoint is automatic; edit Start and End instead.")
+                return
+            if key in ("start_sec", "end_sec") and row.get("type") == "hard_cut":
+                self._status("Hard cuts have one frame; edit Time instead.")
+                return
         bbox = self._grid.bbox(iid, col)
         if not bbox:
             return

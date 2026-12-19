@@ -50,6 +50,7 @@ coded. The worklist selects; it never writes.
 from __future__ import annotations
 
 import csv
+from analyzer.transition_timing import GRADUAL_TYPES, TIMING_COLUMNS, set_transition_time
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, Signal
@@ -232,7 +233,7 @@ class CodeView(QWidget):
         super().__init__()
         self._transitions = kind == "transitions"
         self._columns = (["timestamp_hms", "timestamp_sec", "type",
-                          "scene_relation", "notes"] if self._transitions else COLUMNS)
+                          "scene_relation", "notes"] + TIMING_COLUMNS if self._transitions else COLUMNS)
         self._window = window
         self._episode: Path | None = None
         self._pending_episode: Path | None = None
@@ -240,6 +241,7 @@ class CodeView(QWidget):
         self._player = None
         self._events: list[dict] = []
         self._dirty = False
+        self._range_start = None
         self.controls: list[QWidget] = []
 
         lay = QVBoxLayout(self)
@@ -250,7 +252,7 @@ class CodeView(QWidget):
         self._target = QLabel("No episode selected")
         self.controls.append(self._target)
         bar.row.addWidget(self._target, 1)
-        self._btn_open = QPushButton("Open Episode")
+        self._btn_open = QPushButton("Open Episode…")
         self._btn_open.clicked.connect(self._open_episode)
         bar.row.addWidget(self._btn_open)
         self.controls.append(self._btn_open)
@@ -290,6 +292,8 @@ class CodeView(QWidget):
         self._player = player_mod.VideoPlayer()
         ll.addWidget(self._player, 1)
         ll.addWidget(self._mark_row())
+        if self._transitions:
+            ll.addWidget(self._range_row())
         split.addWidget(left)
 
         # The worklist sits above the events rather than beside the video: the
@@ -305,9 +309,9 @@ class CodeView(QWidget):
         right = Panel("Coded cuts / transitions" if self._transitions
                       else "Coded fantastical events")
         self._table = QTreeWidget()
-        self._table.setColumnCount(4 if self._transitions else 5)
+        self._table.setColumnCount(6 if self._transitions else 5)
         self._table.setHeaderLabels(
-            ["Time", "Type", "Scene relation", "Note"] if self._transitions
+            ["Frame / midpoint", "Start", "End", "Type", "Scene relation", "Note"] if self._transitions
             else ["Time", "Type", "Relevance", "Repeat", "Note"])
         self._table.setRootIsDecorated(False)
         self._table.setUniformRowHeights(True)
@@ -316,8 +320,15 @@ class CodeView(QWidget):
         self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self._table.setFrameShape(QFrame.NoFrame)
         self._table.header().setStretchLastSection(True)
-        self._table.itemDoubleClicked.connect(self._seek_to_event)
+        self._table.itemDoubleClicked.connect(
+            lambda item, column: self._edit_time() if self._transitions
+            else self._seek_to_event(item, column))
         right.body_layout.addWidget(self._table)
+
+        self._btn_edit_time = QPushButton("Edit time…")
+        self._btn_edit_time.clicked.connect(self._edit_time)
+        self._table.itemSelectionChanged.connect(self._sync)
+        right.add_header_widget(self._btn_edit_time)
 
         self._btn_delete = QPushButton("Delete selected mark")
         self._btn_delete.clicked.connect(self._delete_event)
@@ -328,6 +339,7 @@ class CodeView(QWidget):
 
         split.setStretchFactor(0, 60)
         split.setStretchFactor(1, 40)
+        split.setSizes([720, 520])
 
         body = QWidget()
         bl = QVBoxLayout(body)
@@ -335,8 +347,9 @@ class CodeView(QWidget):
         bl.setSpacing(6)
         bl.addWidget(Ambox(
             "Hand Code Cuts",
-            "Open an episode, pause at a cut, then press Mark Cut. "
-            "Other transition types are available in Type. Save Sheet keeps "
+            "Hard cuts: pause on the first incoming frame and Mark Cut. "
+            "Fades/dissolves: Mark Start, then Mark End; midpoint is automatic. "
+            "Select a row and Edit time to correct it. Save Sheet keeps "
             "your coding; detector comparison is a separate step."
         ) if self._transitions else Ambox(
             "This is a human judgement",
@@ -409,19 +422,77 @@ class CodeView(QWidget):
             "what gets written to the sheet.")
         self._btn_mark.clicked.connect(self._mark)
         if self._transitions:
-            self._type.currentIndexChanged.connect(
-                lambda: self._btn_mark.setText(
-                    "Mark Cut" if self._type.currentData() == "hard_cut"
-                    else "Mark Transition"))
+            self._type.currentIndexChanged.connect(self._timing_type_changed)
         rl.addWidget(self._btn_mark)
         return row
+
+    def _range_row(self):
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self._btn_start = QPushButton("Mark Start")
+        self._btn_end = QPushButton("Mark End")
+        self._range_label = QLabel("Mark the first frame of the transition.")
+        self._range_label.setWordWrap(True)
+        layout.addWidget(self._btn_start)
+        layout.addWidget(self._btn_end)
+        layout.addWidget(self._range_label, 1)
+        self._btn_start.clicked.connect(self._mark_start)
+        self._btn_end.clicked.connect(self._mark_end)
+        self._range_widget = row
+        self._timing_type_changed()
+        return row
+
+    def _timing_type_changed(self):
+        self._range_start = None
+        gradual = self._type.currentData() in GRADUAL_TYPES
+        self._btn_mark.setVisible(not gradual)
+        self._btn_mark.setText("Mark Cut" if self._type.currentData() == "hard_cut"
+                               else "Mark Transition")
+        if hasattr(self, "_range_widget"):
+            self._range_widget.setVisible(gradual)
+            self._range_label.setText("Mark the first frame of the transition.")
+        self._sync()
+
+    def _mark_start(self):
+        episode, kind = self._episode, self._type.currentData()
+        def stamped(seconds):
+            if episode != self._episode or kind != self._type.currentData():
+                return
+            self._range_start = seconds
+            self._range_label.setText(f"Start: {player_mod.sec_to_hms(seconds)} — move to the last transition frame, then Mark End.")
+            self._sync()
+        self._player.stamp(stamped)
+
+    def _mark_end(self):
+        start, episode = self._range_start, self._episode
+        kind, note = self._type.currentData(), self._note.text().strip()
+        if start is None:
+            return
+        def stamped(end):
+            if episode != self._episode or kind != self._type.currentData() or start != self._range_start:
+                return
+            try:
+                event = set_transition_time({"type": kind, "scene_relation": "", "notes": note},
+                                            start=start, end=end)
+            except ValueError as exc:
+                QMessageBox.warning(self, "Invalid transition range", str(exc))
+                return
+            self._events.append(event)
+            self._events.sort(key=lambda e: e["timestamp_sec"])
+            self._dirty = True
+            self._note.clear()
+            self._timing_type_changed()
+            self._refill()
+        self._player.stamp(stamped)
 
     # -- episode -----------------------------------------------------------
     def set_target(self, path: Path | None) -> None:
         """The Library selection, when it names a file rather than a folder."""
-        if path is not None and path.is_file():
-            self._pending_episode = path
-            self._target.setText(f"Ready: {path.name}")
+        self._pending_episode = path if path is not None and path.is_file() else None
+        if self._episode is None:
+            self._target.setText(f"Ready: {path.name}" if self._pending_episode
+                                 else "No episode selected")
         self._sync()
 
     def set_scope(self, scope: Scope) -> None:
@@ -430,15 +501,15 @@ class CodeView(QWidget):
             self.worklist.set_scope(scope)
 
     def _open_episode(self) -> None:
-        episode = self._pending_episode
-        if episode is None:
-            chosen, _ = QFileDialog.getOpenFileName(
-                self, "Open episode", str(self._window._root or ""),
-                "Video (*.mp4 *.mkv *.avi *.mov)")
-            if not chosen:
-                return
-            episode = Path(chosen)
-        self._open_from_worklist(episode)
+        # A Library selection can preselect a file, never bypass the chooser.
+        initial = self._pending_episode
+        if initial is None or initial == self._episode:
+            initial = self._episode.parent if self._episode else self._window._root
+        chosen, _ = QFileDialog.getOpenFileName(
+            self, "Open episode", str(initial or ""),
+            "Video (*.mp4 *.mkv *.avi *.mov)")
+        if chosen:
+            self._open_from_worklist(Path(chosen))
 
     def _open_from_worklist(self, episode: Path) -> None:
         """Switch episodes from the worklist, without losing unsaved marks."""
@@ -466,22 +537,24 @@ class CodeView(QWidget):
         the table, and Save Sheet would have written them into the second
         episode's file under the second episode's name.
         """
-        self._episode = episode
-        self._pending_episode = episode
-        self._player.open(episode)
         from analyzer.validation import find_manual
         existing = (find_manual(episode, get_validation_dir()) if self._transitions
                     else find_event_sheet(episode, get_validation_dir()))
         if existing is not None:
-            # Found wherever a coder filed it — the same lookup code_events.py
-            # scores from, so the screen and the command line open one sheet.
-            self._read_sheet(existing)
+            if self._read_sheet(existing) is False:
+                return
         else:
             self._events = []
             self._dirty = False
             self._sheet = (get_validation_dir()
                            / f"{episode.stem}{'_manual' if self._transitions else '_events'}.csv")
-            self._refill()
+        self._range_start = None
+        self._episode = episode
+        self._pending_episode = None
+        self._player.open(episode)
+        if self._transitions:
+            self._timing_type_changed()
+        self._refill()
         self._target.setText(f"{episode.name} — sheet: {self._sheet.name}")
         if hasattr(self, "worklist"):
             self.worklist.refresh()
@@ -553,18 +626,98 @@ class CodeView(QWidget):
         if self._player is not None and 0 <= index < len(self._events):
             self._player.seek(self._events[index]["timestamp_sec"])
 
+    def _edit_time(self) -> None:
+        items = self._table.selectedItems()
+        if not items:
+            return
+        event = self._events[self._table.indexOfTopLevelItem(items[0])]
+        gradual = self._transitions and event.get("type") in GRADUAL_TYPES
+        from ui.modal import ModalDialogFrame
+        dialog = QDialog(self)
+        body = ModalDialogFrame.install(dialog, "Edit transition times" if gradual else "Edit coded frame")
+        body.addWidget(QLabel("Set start and end; the midpoint is calculated automatically."
+                              if gradual else "Set the single marked frame. No range is used."))
+        if gradual and "start_sec" not in event:
+            note = QLabel("Earlier mark: only its timestamp was stored. Endpoints are unknown; set both to replace it.")
+            note.setWordWrap(True)
+            body.addWidget(note)
+        duration = getattr(self._player, "_duration", 0)
+        step = self._player.frame_duration() if hasattr(self._player, "frame_duration") else 0
+        fields = []
+        for key, label in ([("start_sec", "Start (seconds)"), ("end_sec", "End (seconds)")]
+                           if gradual else [("timestamp_sec", "Frame time (seconds)")]):
+            line = QHBoxLayout()
+            line.addWidget(QLabel(label))
+            spin = QDoubleSpinBox()
+            spin.setObjectName(key)
+            spin.setDecimals(3)
+            spin.setRange(0, max(event.get(key, 0), duration or 86400))
+            spin.setSingleStep(step or 0.001)
+            spin.setValue(event.get(key, 0))
+            line.addWidget(spin)
+            fields.append(spin)
+            current = QPushButton("Use current frame")
+            def capture(_checked=False, target=spin):
+                self._player.stamp(lambda value: target.setValue(value) if dialog.isVisible() else None)
+            current.clicked.connect(capture)
+            current.setEnabled(self._episode is not None)
+            line.addWidget(current)
+            body.addLayout(line)
+        feedback = QLabel("")
+        feedback.setWordWrap(True)
+        body.addWidget(feedback)
+        actions = ModalDialogFrame.add_action_bar(dialog)
+        actions.addStretch(1)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(dialog.reject)
+        actions.addWidget(cancel)
+        apply = QPushButton("Apply")
+        actions.addWidget(apply)
+        def proposed():
+            if gradual:
+                return set_transition_time(event, start=fields[0].value(), end=fields[1].value())
+            updated = set_transition_time(event, seconds=fields[0].value())
+            if not self._transitions:
+                updated = {**event, "timestamp_sec": updated["timestamp_sec"],
+                           "timestamp_hms": updated["timestamp_hms"]}
+            return updated
+        def validate():
+            try:
+                updated = proposed()
+                feedback.setText("Midpoint: " + updated["timestamp_hms"] if gradual else "")
+                apply.setEnabled(True)
+            except ValueError as exc:
+                feedback.setText(str(exc))
+                apply.setEnabled(False)
+        for spin in fields:
+            spin.valueChanged.connect(validate)
+        validate()
+        apply.clicked.connect(dialog.accept)
+        if dialog.exec() == QDialog.Accepted:
+            try:
+                updated = proposed()
+            except ValueError:
+                return
+            event.clear()
+            event.update(updated)
+            self._events.sort(key=lambda e: e["timestamp_sec"])
+            self._dirty = True
+            self._refill()
+
     def _refill(self) -> None:
         self._table.clear()
         for event in self._events:
-            values = ([event["timestamp_hms"], event["type"],
-                       event.get("scene_relation", ""), event["notes"]]
+            values = ([event["timestamp_hms"],
+                       player_mod.sec_to_hms(event["start_sec"]) if "start_sec" in event else "—",
+                       player_mod.sec_to_hms(event["end_sec"]) if "end_sec" in event else "—",
+                       event["type"], event.get("scene_relation", ""), event["notes"]]
                       if self._transitions else [
                 event["timestamp_hms"], event["event_type"],
                 event["narrative_relevance"], event["repeat"],
                 event["notes"]])
             self._table.addTopLevelItem(QTreeWidgetItem(values))
         head = self._table.header()
-        for col in range(4):
+        for col in range(self._table.columnCount()):
             head.setSectionResizeMode(col, QHeaderView.ResizeToContents)
         self._sync()
 
@@ -576,7 +729,7 @@ class CodeView(QWidget):
         if chosen:
             self._read_sheet(Path(chosen))
 
-    def _read_sheet(self, path: Path) -> None:
+    def _read_sheet(self, path: Path) -> bool:
         with path.open(newline="", encoding="utf-8-sig") as fh:
             headers = csv.DictReader(fh).fieldnames or []
         expected = "type" if self._transitions else "event_type"
@@ -584,11 +737,16 @@ class CodeView(QWidget):
             QMessageBox.warning(self, "Different coding sheet",
                                 "Choose a cut/transition sheet for Hand Code Cuts "
                                 "or an event sheet for Hand Code Fantastical Events.")
-            return
+            return False
         warnings: list[str] = []
         from analyzer.validation import parse_manual_csv
-        self._events = (parse_manual_csv(path, warn_cb=warnings.append)
-                        if self._transitions else parse_event_csv(path, warn_cb=warnings.append))
+        try:
+            loaded = (parse_manual_csv(path, warn_cb=warnings.append)
+                      if self._transitions else parse_event_csv(path, warn_cb=warnings.append))
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, "Cannot load coding sheet", str(exc))
+            return False
+        self._events = loaded
         self._sheet = path
         self._dirty = False
         self._refill()
@@ -596,6 +754,8 @@ class CodeView(QWidget):
             QMessageBox.information(
                 self, "Sheet loaded with warnings",
                 f"{path.name} loaded, with:\n\n" + "\n".join(warnings[:12]))
+
+        return True
 
     def _save_sheet(self) -> None:
         if self._sheet is None:
@@ -619,11 +779,16 @@ class CodeView(QWidget):
 
     def _sync(self) -> None:
         has_video = self._player is not None and self._episode is not None
+        if hasattr(self, "_btn_start"):
+            self._btn_start.setEnabled(has_video)
+            self._btn_end.setEnabled(has_video and self._range_start is not None)
         if hasattr(self, "_btn_mark"):
             self._btn_mark.setEnabled(has_video)
         self._btn_save.setEnabled(self._sheet is not None and self._dirty)
         if hasattr(self, "_btn_delete"):
             self._btn_delete.setEnabled(bool(self._events))
+        if hasattr(self, "_btn_edit_time"):
+            self._btn_edit_time.setEnabled(bool(self._table.selectedItems()))
 
 
 # ---------------------------------------------------------------------------

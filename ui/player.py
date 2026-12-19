@@ -6,8 +6,8 @@ means naming the moment it happens, and on Windows QMediaPlayer goes through
 Media Foundation, where seeking on an arbitrary MP4 lands on the nearest
 keyframe rather than the frame asked for. A coder stepping frame by frame
 would be recording the wrong timestamp and would have no way to tell. libvlc
-seeks accurately: a seek to 30.0s reports 30.000s exactly, and stepping by one
-frame duration lands within a millisecond of the frame boundary.
+can report the requested time before the picture changes. Paused steps use
+the decoded video frame and its own presentation timestamp.
 
 Note that libvlc's own `next_frame()` is NOT used — see `step_frame()`. It
 advances the picture without moving the clock, and corrupts the next seek.
@@ -29,13 +29,16 @@ from __future__ import annotations
 import os
 import sys
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QEventLoop, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import (
-    QHBoxLayout, QLabel, QPushButton, QSlider, QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QMessageBox, QPushButton, QSlider, QStackedWidget,
+    QVBoxLayout, QWidget,
 )
 
 from ui import theme
@@ -125,10 +128,9 @@ def available() -> tuple[bool, str]:
 
 
 def sec_to_hms(seconds: float) -> str:
-    seconds = max(0.0, seconds)
-    h, rem = divmod(int(seconds), 3600)
+    whole, frac = divmod(round(max(0.0, seconds) * 100), 100)
+    h, rem = divmod(whole, 3600)
     m, s = divmod(rem, 60)
-    frac = int(round((seconds - int(seconds)) * 100))
     return f"{h:02d}:{m:02d}:{s:02d}.{frac:02d}"
 
 
@@ -176,6 +178,80 @@ class VideoSurface(QWidget):
         painter.drawText(self.rect(), Qt.AlignCenter, self.IDLE_TEXT)
 
 
+class _FrameReader:
+    """Single-worker decoder with a bounded window of recent video frames."""
+
+    def __init__(self):
+        self.media = None
+        self.frames = deque()
+
+    def close(self):
+        self.frames.clear()
+        self.iterator = None
+        if self.media is not None:
+            self.media.close()
+            self.media = None
+
+    def __call__(self, path: Path, seconds: float) -> tuple[float, QImage]:
+        import av
+
+        if self.media is None or self.path != path:
+            self.close()
+            self.media = av.open(str(path))
+            self.path = path
+            stream = self.media.streams.video[0]
+            stream.thread_type = "AUTO"
+            stream.thread_count = 4
+            # Bound memory for large videos. Typical 1080p YUV420 frames
+            # occupy about 3 MB each. Keep at most two seconds at 30 fps.
+            pixels = max(1, stream.width * stream.height)
+            self.frames = deque(maxlen=max(2, min(60, (128 << 20) // (2 * pixels))))
+        stream = self.media.streams.video[0]
+        start = stream.start_time or 0
+        tick = float(stream.time_base)
+        # Allow half a millisecond for timestamps rounded by the playback clock.
+        target = start + int((seconds + 0.0005) / tick)
+        if stream.duration:
+            target = min(target, start + stream.duration - 1)
+        if (not self.frames or target < self.frames[0].pts
+                or (target - self.frames[-1].pts) * tick > 1.1):
+            self.frames.clear()
+            self.media.seek(target, stream=stream, backward=True)
+            self.iterator = self.media.decode(stream)
+        if not self.frames or self.frames[-1].pts < target:
+            for frame in self.iterator:
+                if frame.pts is None:
+                    continue
+                self.frames.append(frame)
+                if frame.pts >= target:
+                    break
+        if not self.frames:
+            raise ValueError("No video frame at this position")
+        selected = next((f for f in reversed(self.frames) if f.pts <= target),
+                        self.frames[0])
+        rgb = selected.to_ndarray(format="rgb24")
+        image = QImage(rgb.data, selected.width, selected.height, rgb.strides[0],
+                       QImage.Format_RGB888).copy()
+        return (selected.pts - start) * tick, image
+
+
+class _Still(QWidget):
+    image = None
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(color("video_surface")))
+        if self.image is None:
+            painter.setPen(QColor(color("video_surface_text")))
+            painter.drawText(self.rect(), Qt.AlignCenter, "Loading frame…")
+            return
+        rect = self.image.rect()
+        rect.setSize(rect.size().scaled(self.size(), Qt.KeepAspectRatio))
+        rect.moveCenter(self.rect().center())
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        painter.drawImage(rect, self.image)
+
+
 class VideoPlayer(QWidget):
     """Transport controls over a VLC surface, reporting the current time."""
 
@@ -191,6 +267,20 @@ class VideoPlayer(QWidget):
         self._vlc = vlc
         self._instance = _libvlc()
         self._player = self._instance.media_player_new()
+        self._pending_seek: float | None = None
+        self._resume = False
+        self._generation = 0
+        self._path = None
+        self._target = None
+        self._shown = None
+        self._request = 0
+        self._job = None
+        self._decoder = ThreadPoolExecutor(max_workers=1)
+        self._reader = _FrameReader()
+        self._closed = False
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.timeout.connect(self._preview)
         self._duration = 0.0
         self._scrubbing = False
         self._fps = 0.0
@@ -202,7 +292,11 @@ class VideoPlayer(QWidget):
         lay.setSpacing(4)
 
         self.surface = VideoSurface()
-        lay.addWidget(self.surface, 1)
+        self._still = _Still()
+        self._screens = QStackedWidget()
+        self._screens.addWidget(self.surface)
+        self._screens.addWidget(self._still)
+        lay.addWidget(self._screens, 1)
 
         self._slider = QSlider(Qt.Horizontal)
         self._slider.setRange(0, 1000)
@@ -247,8 +341,22 @@ class VideoPlayer(QWidget):
 
     # -- source -----------------------------------------------------------
     def open(self, path: Path) -> None:
+        self._clear_preview()
+        if self._closed:
+            self._decoder = ThreadPoolExecutor(max_workers=1)
+            self._reader = _FrameReader()
+            self._closed = False
+            self._tick.start()
+        if self._path is not None:
+            self._decoder.submit(self._reader.close)
+        self._path = path
+        self._duration = self._fps = 0.0
+        self._scrubbing = False
+        self._slider.setValue(0)
         media = self._instance.media_new(str(path))
         self._player.set_media(media)
+        media.parse_with_options(self._vlc.MediaParseFlag.local, 0)
+        media.release()
         # libvlc owns the pixels from here, so Qt stops drawing the placeholder
         # over them. Set before play() rather than after: the first frame can
         # arrive inside this call.
@@ -260,32 +368,91 @@ class VideoPlayer(QWidget):
             self._player.set_nsobject(handle)
         else:
             self._player.set_xwindow(handle)
-        media.parse_with_options(self._vlc.MediaParseFlag.local, 0)
-        self._player.play()
-        # Paused on arrival: a coder wants the first frame held, not the
-        # episode running. set_pause(1) rather than pause(), which TOGGLES —
-        # and a toggle sent before playback has actually begun does nothing,
-        # leaving the video running under a button that says "Pause". Retried
-        # because how long libvlc takes to start is not knowable up front.
-        self._settle = 0
-        QTimer.singleShot(150, self._hold_first_frame)
+        self._start(0.0, resume=False)
 
-    def _hold_first_frame(self) -> None:
-        self._player.set_pause(1)
-        self._settle += 1
-        if self._player.is_playing() and self._settle < 20:
-            QTimer.singleShot(100, self._hold_first_frame)
+    def _inactive(self) -> bool:
+        state = self._vlc.State
+        return self._player.get_state() in (state.Ended, state.Stopped, state.Error)
+
+    def _start(self, seconds: float, *, resume: bool) -> None:
+        # After EOF set_time changes VLC's clock but does not restore video
+        # output. Restart the input, then apply the latest request in _sync.
+        self._generation += 1
+        self._pending_seek = seconds
+        self._start_deadline = time.monotonic() + 10
+        self._resume = resume
+        self._anchor_pos = seconds
+        self._anchor_time = time.monotonic()
+        if self._inactive():
+            self._player.stop()
+        if self._player.play() < 0:
+            self._pending_seek = None
+
+    def _finish_start(self) -> None:
+        state = self._vlc.State
+        current = self._player.get_state()
+        if time.monotonic() >= self._start_deadline:
+            self._pending_seek = None
+            self._player.stop()
+            QMessageBox.warning(self, "Video unavailable",
+                                "Video did not load. Press Play to retry. Your marks are unchanged.")
+            return
+        if current not in (state.Playing, state.Paused):
+            if current == state.Error:
+                self._pending_seek = None
+            return
+        # Playing may be reported before the first video output is attached.
+        # Commands issued then can be silently lost during decoder startup.
+        if not self._player.has_vout() or not self._player.is_seekable():
+            return
+        if not self._resume and current != state.Paused:
+            self._player.set_pause(1)
+            return
+        target = self._pending_seek
+        self._pending_seek = None
+        if target or not self._resume:
+            self._player.set_time(round(target * 1000))
+        if self._resume and current == state.Paused:
+            self._player.play()
+        self._anchor_time = time.monotonic()
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._path = None
+        self._clear_preview()
+        self._decoder.submit(self._reader.close)
+        self._decoder.shutdown(wait=False)
+        self._generation += 1
+        self._pending_seek = None
         self._tick.stop()
         self._player.stop()
 
     # -- transport --------------------------------------------------------
     def toggle(self) -> None:
-        self._player.pause()
+        if self._target is not None:
+            seconds = self._target
+            self._clear_preview()
+            self.seek(seconds)
+            if self._pending_seek is not None:
+                self._resume = True
+            else:
+                self._player.play()
+        elif self._pending_seek is not None:
+            self._resume = not self._resume
+        elif self._inactive():
+            self._start(0.0, resume=True)
+        elif self.is_playing():
+            self._player.set_pause(1)
+        elif self._duration and self.position() >= self._duration:
+            self.seek(0.0)
+            self._player.play()
+        else:
+            self._player.play()
 
     def nudge(self, delta: float) -> None:
-        self.seek(self.position() + delta)
+        self._move(delta)
 
     def step_frame(self, frames: int = 1) -> None:
         """Move by whole frames, forward or back.
@@ -301,19 +468,77 @@ class VideoPlayer(QWidget):
         stayed there. Re-asserting pause, seeking twice and set_position all
         failed to clear it.
 
-        Seeking by a frame duration has neither problem: the step lands within
-        a millisecond of the frame boundary, the clock follows it, later seeks
-        stay exact — and stepping backwards becomes possible, which
-        `next_frame()` cannot do at all.
+        Keep fractional frame durations across a burst of clicks.
         """
         frame = self.frame_duration()
         if frame <= 0:
             return
-        self.seek(self.position() + frames * frame)
+        self._move(frames * frame)
+
+    def _clear_preview(self):
+        self._preview_timer.stop()
+        self._request += 1
+        self._target = self._shown = None
+        self._still.image = None
+        self._screens.setCurrentWidget(self.surface)
+
+    def _move(self, delta):
+        if self._path is None:
+            return
+        if self._target is None:
+            self._generation += 1
+            if self._pending_seek is not None:
+                self._resume = False
+            elif self.is_playing():
+                self._player.set_pause(1)
+            self._target = self.position()
+        # Never build successive steps from a stale or rounded VLC clock.
+        # Clamp the net movement once. Opposite clicks within the same
+        # burst must cancel even if an intermediate target crossed EOF.
+        self._target += delta
+        self._request += 1
+        self._shown = None
+        # Keep the last picture until its replacement is ready. Blanking
+        # the surface between steps produces a visible flash on every click.
+        self._time.setText("Loading frame…")
+        self._preview_timer.start(45)
+
+    def _preview(self):
+        # Only one decode can be in flight. Replace queued work with the
+        # latest target and ignore results from older clicks or episodes.
+        if self._target is None:
+            return
+        if self._job is not None and not self._job.done():
+            self._preview_timer.start(15)
+            return
+        if self._job is None or self._job_id != self._request:
+            self._job_id = self._request
+            self._job = self._decoder.submit(self._reader, self._path, self.position())
+            self._preview_timer.start(15)
+            return
+        try:
+            self._shown, self._still.image = self._job.result()
+        except Exception as exc:
+            self._clear_preview()
+            QMessageBox.warning(self, "Frame unavailable", str(exc))
+            return
+        finally:
+            self._job = None
+        self._target = self._shown
+        self._screens.setCurrentWidget(self._still)
+        self._still.update()
+        self._sync()
 
     def seek(self, seconds: float) -> None:
+        if self._target is not None:
+            self._clear_preview()
         seconds = max(0.0, min(seconds, self._duration or seconds))
-        self._player.set_time(int(round(seconds * 1000)))
+        if self._pending_seek is not None:
+            self._pending_seek = seconds
+        elif self._inactive():
+            self._start(seconds, resume=False)
+        else:
+            self._player.set_time(int(round(seconds * 1000)))
         self._anchor_pos = seconds
         self._anchor_time = time.monotonic()
         self.position_changed.emit(seconds)
@@ -331,12 +556,17 @@ class VideoPlayer(QWidget):
         """The ground truth a mark is built from — never read this directly
         to record one; call `stamp()` instead.
 
-        Exact when paused or after a seek. During PLAYBACK libvlc's own
+        During a preview request this is the target, not yet stampable.
+        During PLAYBACK libvlc's own
         clock is coarse — measured, it only refreshes every 0.2–0.5s on
         23.976fps material (a ~0.042s frame), independent of how often this
         is polled — so a value read here while playing can be up to half a
         second stale relative to what is on screen at that instant.
         """
+        if self._target is not None:
+            return max(0.0, min(self._target, self._duration or self._target))
+        if self._pending_seek is not None:
+            return self._pending_seek
         ms = self._player.get_time()
         return max(0.0, ms / 1000.0) if ms and ms > 0 else 0.0
 
@@ -353,26 +583,40 @@ class VideoPlayer(QWidget):
         back — closing the gap between "the coder saw the cut" and "the
         clock we read really stopped there".
 
-        The settle loop mirrors `_hold_first_frame`'s bounded-retry idiom.
         Measured in steady-state playback (not cold-open): `set_pause(1)`
         flips `is_playing()` False and freezes `get_time()` within ~20ms, so
-        the 15x20ms=300ms cap here is a safety margin, not the normal path.
-        `set_pause(1)` is used rather than `toggle()` for the same reason
-        `_hold_first_frame` avoids it — toggling assumes you already know
-        the state you are toggling away from.
+        allow up to two seconds for a decoder restart.
+        Always wait for the decoder when recovering from end of video.
         """
-        if not self.is_playing():
+        if self._target is not None:
+            if self._shown is None:
+                QMessageBox.information(self, "Loading frame",
+                                        "Wait for the picture, then mark it. No mark was recorded.")
+            else:
+                callback(round(self._shown, 3))
+            return
+        if self._pending_seek is not None:
+            self._resume = False
+            self._settle_stamp(callback, 0, self._generation)
+            return
+        if self._player.get_state() in (self._vlc.State.Paused, self._vlc.State.Ended):
             callback(self.position())
             return
         self._player.set_pause(1)
-        self._settle_stamp(callback, 0)
+        self._settle_stamp(callback, 0, self._generation)
 
     def _settle_stamp(self, callback: Callable[[float], None],
-                       tries: int) -> None:
-        if not self.is_playing() or tries >= 15:
+                       tries: int, generation: int) -> None:
+        if generation != self._generation:
+            return
+        if self._pending_seek is None and self._player.get_state() == self._vlc.State.Paused:
             callback(self.position())
             return
-        QTimer.singleShot(20, lambda: self._settle_stamp(callback, tries + 1))
+        if tries < 100:
+            QTimer.singleShot(20, lambda: self._settle_stamp(callback, tries + 1, generation))
+        else:
+            QMessageBox.warning(self, "Frame unavailable",
+                                "No mark was recorded. Pause on the desired frame and try again.")
 
     # -- state ------------------------------------------------------------
     def _begin_scrub(self) -> None:
@@ -399,11 +643,13 @@ class VideoPlayer(QWidget):
         if raw != self._anchor_pos:
             self._anchor_pos = raw
             self._anchor_time = now
-        if self.is_playing():
+        if self._target is None and self.is_playing():
             return self._anchor_pos + (now - self._anchor_time)
         return raw
 
     def _sync(self) -> None:
+        if self._pending_seek is not None:
+            self._finish_start()
         length = self._player.get_length()
         if length and length > 0:
             self._duration = length / 1000.0
@@ -417,8 +663,10 @@ class VideoPlayer(QWidget):
             pos = self._display_position()
             if self._duration:
                 self._slider.setValue(int(pos / self._duration * 1000))
-        self._time.setText(
-            f"{sec_to_hms(pos)} / {sec_to_hms(self._duration)}")
-        self._btn_play.setText(
-            "Pause" if self._player.is_playing() else "Play")
+        if self._target is not None and self._shown is None:
+            self._time.setText("Loading frame…")
+        else:
+            self._time.setText(f"{sec_to_hms(pos)} / {sec_to_hms(self._duration)}")
+        playing = self._resume if self._pending_seek is not None else self.is_playing()
+        self._btn_play.setText("Pause" if playing else "Play")
         self.position_changed.emit(pos)

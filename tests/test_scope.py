@@ -670,15 +670,22 @@ def test_extension_matching_ignores_case(tmp_path):
     assert len(list_episodes(show)) == 2
 
 
-def test_library_scan_cache_invalidates_when_directory_changes(tmp_path):
+def test_library_scan_sees_changes_with_identical_directory_timestamps(tmp_path, monkeypatch):
     from analyzer.show_index import list_episodes
     show = tmp_path / "Show"
     show.mkdir()
     (show / "one.mp4").write_bytes(b"")
+    original = type(show).stat
+    revision = show.stat()
+    def same_revision(path, *args, **kwargs):
+        return revision if path == show else original(path, *args, **kwargs)
+    monkeypatch.setattr(type(show), "stat", same_revision)
     assert [p.name for p in list_episodes(show)] == ["one.mp4"]
 
     (show / "two.mkv").write_bytes(b"")
     assert [p.name for p in list_episodes(show)] == ["one.mp4", "two.mkv"]
+    (show / "one.mp4").rename(show / "new.mp4")
+    assert [p.name for p in list_episodes(show)] == ["new.mp4", "two.mkv"]
 
 
 # --- the Index obeys the context, and its Shows view is derived --------------

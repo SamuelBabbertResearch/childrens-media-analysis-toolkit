@@ -182,6 +182,72 @@ def run(report_path: str) -> int:
                 app.processEvents()
                 window.grab().save(str(scratch / (key + "-coding.png")))
                 view._player.close()
+            view = tab.cuts
+            tab._views._buttons["Hand Code Cuts"].click()
+            view._load_episode(video)
+            view._type.setCurrentIndex(view._type.findData("fade_in"))
+            original_stamp = view._player.stamp
+            try:
+                view._player.stamp = lambda callback: callback(0.2)
+                view._btn_start.click()
+                view._player.stamp = lambda callback: callback(0.8)
+                view._btn_end.click()
+            finally:
+                view._player.stamp = original_stamp
+            view._table.setCurrentItem(view._table.topLevelItem(0))
+            from PySide6.QtCore import QTimer
+            from PySide6.QtWidgets import QDoubleSpinBox, QPushButton
+            def edit_range():
+                dialog = app.activeModalWidget()
+                dialog.findChild(QDoubleSpinBox, "start_sec").setValue(0.4)
+                dialog.findChild(QDoubleSpinBox, "end_sec").setValue(1.0)
+                dialog.grab().save(str(scratch / "edit-transition.png"))
+                next(b for b in dialog.findChildren(QPushButton) if b.text() == "Apply").click()
+            QTimer.singleShot(300, edit_range)
+            view._btn_edit_time.click()
+            view._save_sheet()
+            rows = parse_manual_csv(view._sheet)
+            if rows[0]["start_sec"] != 0.4 or rows[0]["end_sec"] != 1.0 or rows[0]["timestamp_sec"] != 0.7:
+                raise RuntimeError("Range edit did not survive saved CSV")
+            if rows[1]["type"] != "hard_cut" or "start_sec" in rows[1]:
+                raise RuntimeError("Hard cut acquired an interval")
+            view._read_sheet(view._sheet)
+            window.grab().save(str(scratch / "transition-ranges.png"))
+            checks["transition_ranges_edit_and_csv"] = True
+            transport = view._player
+            # The offscreen Qt surface has no native VLC output. Pin the
+            # starting position and nominal rate from the synthetic source.
+            transport._player.stop()
+            transport._pending_seek = 1.0
+            transport._fps = 24
+            transport._tick.stop()
+            from PySide6.QtWidgets import QMessageBox
+            failures = []
+            warning = QMessageBox.warning
+            QMessageBox.warning = lambda parent, title, detail: failures.append(detail)
+            for _ in range(5):
+                transport.nudge(1)
+                transport.step_frame(-1)
+                transport.nudge(-1)
+                transport.step_frame(1)
+            transport.step_frame(1)
+            deadline = time.monotonic() + 10
+            try:
+                while not failures and transport._shown is None and time.monotonic() < deadline:
+                    app.processEvents()
+                    time.sleep(0.01)
+            finally:
+                QMessageBox.warning = warning
+            if failures:
+                raise RuntimeError(failures[0])
+            if transport._shown is None or transport._still.image.isNull():
+                raise RuntimeError("No paused preview after reopening the video")
+            stamps = []
+            transport.stamp(stamps.append)
+            if stamps != [1.042]:
+                raise RuntimeError(f"Wrong frame after rapid stepping: {stamps}")
+            checks["rapid_step_stamp"] = stamps[0]
+            view._player.close()
             checks["direct_coding_choices_and_sheets"] = True
         finally:
             handcoding.get_validation_dir = old_validation_dir

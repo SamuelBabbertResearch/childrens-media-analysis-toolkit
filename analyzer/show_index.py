@@ -27,7 +27,6 @@ results keep their keys and only the "n of m analyzed" denominators move.
 from __future__ import annotations
 import os
 import re
-from functools import lru_cache
 from pathlib import Path
 
 # Every container the tool treats as an episode. One definition, because four
@@ -37,26 +36,14 @@ VIDEO_EXTENSIONS = frozenset(
     {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".m4v"})
 
 
-@lru_cache(maxsize=4096)
-def _scan_directory(path: str, mtime_ns: int, ctime_ns: int
-                    ) -> tuple[tuple[str, bool, bool], ...]:
-    """One directory revision as ``(name, is_dir, is_file)`` records."""
-    del mtime_ns, ctime_ns             # revision fields belong in cache key
+def _entries(directory: Path) -> tuple[tuple[str, bool, bool], ...]:
+    """Read current entries. Directory timestamps can span multiple edits."""
     try:
-        with os.scandir(path) as entries:
+        with os.scandir(directory) as entries:
             return tuple((entry.name, entry.is_dir(), entry.is_file())
                          for entry in entries)
     except OSError:
         return ()
-
-
-def _entries(directory: Path) -> tuple[tuple[str, bool, bool], ...]:
-    """Read a directory once until its on-disk revision changes."""
-    try:
-        stat = directory.stat()
-    except OSError:
-        return ()
-    return _scan_directory(str(directory), stat.st_mtime_ns, stat.st_ctime_ns)
 
 
 def list_videos(directory: Path) -> list[Path]:
